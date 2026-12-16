@@ -21,8 +21,9 @@ echo " Irodori-TTS Google Colab Environment Setup (Inference Only)"
 echo "================================================================"
 
 "$PYTHON" - <<'PY'
-import torch
-print(f"Python / PyTorch : {torch.__version__}")
+import sys, torch
+print(f"Python           : {sys.version.split()[0]}")
+print(f"PyTorch          : {torch.__version__}")
 print(f"CUDA available   : {torch.cuda.is_available()}")
 if torch.cuda.is_available():
     name = torch.cuda.get_device_name(0)
@@ -36,47 +37,71 @@ PY
 
 echo
 echo "[1/3] Installing cloud web API dependencies (fastapi, uvicorn, python-multipart)..."
-"$PYTHON" -m pip install -q --upgrade "fastapi>=0.110" "python-multipart>=0.0.9" "uvicorn>=0.29"
+"$PYTHON" -m pip install --no-cache-dir --upgrade "fastapi>=0.110" "python-multipart>=0.0.9" "uvicorn>=0.29"
 
-echo "[2/3] Installing inference dependencies (preserving Colab CUDA PyTorch)..."
-"$PYTHON" -m pip install -q \
-  "peft>=0.18.0" \
-  "safetensors>=0.7.0" \
-  "soundfile>=0.12.0" \
-  "sentencepiece>=0.1.99,<0.2" \
-  "huggingface-hub>=0.34.0" \
-  "pyyaml>=6.0" \
-  "tqdm>=4.67.3"
+echo
+echo "[2/3] Checking & installing missing inference dependencies (Python 3.10-3.13 compatible)..."
+"$PYTHON" - <<'PY'
+import importlib.util
+import subprocess
+import sys
 
-# Check transformers version (Irodori-TTS requires transformers >= 5.x or compatible tokenizer)
-"$PYTHON" - <<'PY' || "$PYTHON" -m pip install -q "transformers>=5.12.1,<6"
-import importlib.metadata
-ver = importlib.metadata.version("transformers")
-major = int(ver.split(".")[0])
-print(f"transformers     : {ver}")
-raise SystemExit(0 if major >= 5 else 1)
+# Only install packages that are missing so we never downgrade/break Colab's
+# preinstalled CUDA torch, transformers, or sentencepiece (cp313 wheels).
+wanted = [
+    ("peft", "peft>=0.14.0"),
+    ("safetensors", "safetensors>=0.4.0"),
+    ("soundfile", "soundfile>=0.12.0"),
+    ("sentencepiece", "sentencepiece>=0.1.99"),
+    ("huggingface_hub", "huggingface-hub>=0.26.0"),
+    ("transformers", "transformers>=4.45.0,<6"),
+    ("yaml", "pyyaml>=6.0"),
+    ("tqdm", "tqdm>=4.66.0"),
+    ("einops", "einops>=0.7.0"),
+]
+
+missing = [spec for mod, spec in wanted if importlib.util.find_spec(mod) is None]
+if missing:
+    print("Installing missing packages:", ", ".join(missing), flush=True)
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "--no-cache-dir", *missing])
+else:
+    print("All base inference packages are already installed.", flush=True)
 PY
 
+echo
 echo "[3/3] Installing DACVAE audio codec (--no-deps so CUDA PyTorch is untouched)..."
-if ! "$PYTHON" -c "import dacvae" >/dev/null 2>&1; then
-  "$PYTHON" -m pip install -q --no-deps "git+https://github.com/facebookresearch/dacvae"
+if ! "$PYTHON" -c "from dacvae import DACVAE" >/dev/null 2>&1; then
+  "$PYTHON" -m pip install --no-cache-dir --no-deps "git+https://github.com/facebookresearch/dacvae"
 fi
 
 if [[ "$INSTALL_QUANTIZED" -eq 1 ]]; then
+  echo
   echo "[opt] Installing torchao for int8 low_vram quantized checkpoints..."
-  "$PYTHON" -m pip install -q --no-deps "torchao>=0.16.0,<0.17.0"
+  "$PYTHON" -m pip install --no-cache-dir --no-deps "torchao"
 fi
 
 echo
-echo "Verifying CUDA PyTorch is still intact..."
+echo "Verifying environment..."
 "$PYTHON" - <<'PY'
 import importlib.util, torch
-assert torch.cuda.is_available() or True
-required = ["torch", "torchaudio", "transformers", "peft", "safetensors", "soundfile", "dacvae", "fastapi", "multipart", "uvicorn"]
+required = [
+    "torch",
+    "torchaudio",
+    "transformers",
+    "peft",
+    "safetensors",
+    "soundfile",
+    "dacvae",
+    "fastapi",
+    "multipart",
+    "uvicorn",
+]
 missing = [m for m in required if importlib.util.find_spec(m) is None]
 print(f"PyTorch : {torch.__version__} (CUDA={torch.cuda.is_available()})")
 if missing:
     print(f"MISSING : {', '.join(missing)}")
     raise SystemExit(1)
+from dacvae import DACVAE  # noqa: F401
+print("DACVAE  : ok")
 print("All inference dependencies are ready!")
 PY
