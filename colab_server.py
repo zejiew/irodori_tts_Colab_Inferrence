@@ -1,24 +1,25 @@
-"""Google Colab-adapted inference backend for Irodori-TTS-Desktop.
+"""Google Colab-adapted backend (inference + LoRA training) for Irodori-TTS-Desktop.
 
 Wire-compatible with ``irodori_tts.cloud.client.CloudClient`` (PROTOCOL_VERSION = 1),
 so the existing Irodori-TTS-Desktop app connects to it via Settings -> Cloud backend
 without any modification to the desktop app or upstream repository files.
 
 Key Colab adaptations compared to ``irodori_tts.cloud.server``:
-1. Warm VRAM model cache: keeps ``InferenceRuntime`` loaded across requests instead
-   of loading and unloading ~3-13 GB weights on every single generation.
-2. Content-addressed LoRA adapter cache + upload path fix: supports both
+1. Warm VRAM model cache for inference: keeps ``InferenceRuntime`` loaded across
+   generation requests instead of reloading weights on every single clip.
+2. Automatic VRAM handoff for LoRA training: unloads the warm inference cache
+   before starting ``train.py`` so the full Colab GPU memory (e.g. 15 GiB T4) is
+   available for training, and supports ``--stop-file`` & ``/continue`` resume.
+3. Content-addressed LoRA adapter cache + upload path fix: supports both
    ``input/adapter.zip`` (what ``worker.py`` actually uploads) and
    ``input/adapter/*.zip``, hashing the archive so repeated requests with the same
    trained voice reuse the cached PEFT adapter in VRAM.
-3. Smart precision selection for Colab GPUs (T4 / L4 / A100): avoids slow bf16
+4. Smart precision selection for Colab GPUs (T4 / L4 / A100): avoids slow bf16
    software emulation on Turing/Volta GPUs (T4, compute capability < 8.0) when
    running v4.1-small, while using native bf16 on Ampere+ (L4/A100) or when needed
    for large models.
-4. Supports base model variants (standard / low_vram / fast MeanFlow) and Google
+5. Supports base model variants (standard / low_vram / fast MeanFlow) and Google
    Drive model caching via ``--base-map`` / ``--cache-dir``.
-5. Inference-only guard: serves ``generate``, ``batch``, and ``preview`` jobs cleanly
-   and rejects ``train`` with a clear message.
 
 Usage:
     python colab_server.py --host 127.0.0.1 --port 7863 --token <secret>
@@ -82,6 +83,7 @@ _bootstrap_repo = _ensure_repo_on_sys_path()
 
 from irodori_tts.cloud.protocol import (  # noqa: E402
     FINAL_STATES,
+    KINDS,
     PROTOCOL_VERSION,
     REQUEST_ID_HEADER,
     TOKEN_HEADER,
@@ -97,7 +99,7 @@ except ImportError:  # pragma: no cover
     FastAPI = Request = FileResponse = JSONResponse = None
 
 
-INFERENCE_KINDS = ("generate", "batch", "preview")
+SUPPORTED_KINDS = tuple(KINDS)
 NAME_HEADER = "X-Irodori-Name"
 MAX_EVENTS_PER_READ = 2000
 KEEP_JOBS = 40
@@ -536,6 +538,10 @@ class Job:
         return (self.root or Path(".")) / "jobs" / self.id
 
     @property
+    def stop_file(self) -> Path:
+        return self.folder / "stop"
+
+    @property
     def event_log(self) -> Path:
         return self.folder / "events.jsonl"
 
@@ -693,6 +699,7 @@ class Registry:
             return job.public()
         job.cancel_requested = True
         job.message = "stopping at the next safe boundary"
+        job.stop_file.touch()
         self.emit(job, "stage", message=job.message)
         self._persist(job)
         return job.public()
@@ -725,17 +732,20 @@ class Registry:
                 self.finish(job, "failed", error=job.error or "the job ended without a result")
 
 
-def validate_inference_request(kind: str, request: dict) -> None:
+def validate_job_request(kind: str, request: dict, folder: Path) -> None:
     if not isinstance(request, dict):
         raise JobError(400, "the request must be a JSON object")
-    if kind == "train":
-        raise JobError(
-            400,
-            "this Google Colab backend is configured for inference only "
-            "(generate / batch / preview); training is disabled",
-        )
-    if kind not in INFERENCE_KINDS:
+    if kind not in SUPPORTED_KINDS:
         raise JobError(400, f"unknown job kind: {kind}")
+    if kind == "train":
+        config = request.get("config")
+        if not isinstance(config, dict) or not isinstance(config.get("train"), dict):
+            raise JobError(400, "a training job needs the run configuration")
+        if not (folder / "input" / "manifest.jsonl").is_file():
+            raise JobError(400, "a training job needs the dataset manifest")
+        if not isinstance(request.get("base"), dict):
+            raise JobError(400, "a training job needs the base model record")
+        return
     body = request.get("request")
     if not isinstance(body, dict) or not str(body.get("text") or "").strip():
         raise JobError(400, "a generation job needs the text to speak")
@@ -744,7 +754,7 @@ def validate_inference_request(kind: str, request: dict) -> None:
 
 
 class ColabInferenceService:
-    """Inference-only cloud service with warm VRAM caching for Google Colab."""
+    """Colab cloud service supporting both LoRA training and warm-cached inference."""
 
     def __init__(
         self,
@@ -782,9 +792,9 @@ class ColabInferenceService:
     def health(self) -> dict:
         return {
             "ok": True,
-            "app": "Irodori TTS Colab inference backend",
+            "app": "Irodori TTS Colab backend",
             "protocol": PROTOCOL_VERSION,
-            "kinds": list(INFERENCE_KINDS),
+            "kinds": list(SUPPORTED_KINDS),
             "device": self.device,
             "gpu": self.gpu,
             "token_required": bool(self.token),
@@ -803,9 +813,10 @@ class ColabInferenceService:
             return None
 
     def start_job(self, kind: str, request: dict, request_id: str, uploads) -> dict:
+        if kind not in SUPPORTED_KINDS:
+            raise JobError(400, f"unknown job kind: {kind}")
         if not valid_request_id(request_id):
             raise JobError(400, "the request id is missing or malformed")
-        validate_inference_request(kind, request)
         known = self.registry.requests.get(request_id)
         if known:
             return self.registry.get(known).public()
@@ -819,6 +830,7 @@ class ColabInferenceService:
                 with target.open("wb") as sink:
                     shutil.copyfileobj(source, sink, 1024 * 1024)
             write_json(job.folder / "request.json", {"kind": kind, "request": request})
+            validate_job_request(kind, request, job.folder)
         except BaseException as exc:  # noqa: BLE001
             self.registry.finish(job, "failed", error=log_line(exc))
             self.registry.remove(job.id)
@@ -844,6 +856,36 @@ class ColabInferenceService:
 
     def cancel(self, job_id: str) -> dict:
         return self.registry.cancel(self.registry.get(job_id))
+
+    def continue_job(self, job_id: str, body: dict) -> dict:
+        """Continue a finished LoRA training job on to a larger step budget."""
+        job = self.registry.get(job_id)
+        if job.kind != "train":
+            raise JobError(400, "only a training job can be continued")
+        if job.state == "running":
+            raise JobError(409, "the job is still running")
+        if job.state not in FINAL_STATES:
+            raise JobError(409, "the job has not finished yet")
+        request = body.get("request") if isinstance(body.get("request"), dict) else {}
+        if not isinstance(request.get("config"), dict):
+            raise JobError(400, "continuing a job needs the run configuration")
+        if job.thread is not None and job.thread.is_alive():
+            raise JobError(409, "the job is still running")
+        write_json(job.folder / "request.json", {"kind": "train", "request": request})
+        job.state = "queued"
+        job.ended = None
+        job.error = None
+        job.cancel_requested = False
+        job.message = "queued to continue"
+        job.stop_file.unlink(missing_ok=True)
+        self.registry._persist(job)
+        self.registry.emit(job, "stage", message="continuing from the last checkpoint")
+        thread = threading.Thread(
+            target=self._run_gated, args=(job,), name=f"colab-job-{job.id[:8]}", daemon=True
+        )
+        job.thread = thread
+        thread.start()
+        return job.public()
 
     def job(self, job_id: str) -> dict:
         self.registry.sweep_stalled()
@@ -895,10 +937,30 @@ class ColabInferenceService:
             request = payload.get("request") or {}
             output = job.folder / "output"
             output.mkdir(parents=True, exist_ok=True)
-            base_checkpoint, _name = self.resolver.resolve(
-                request.get("base"), model_hint=request.get("model")
-            )
-            artifacts, result = self._generate(job, request, base_checkpoint, emit)
+            if job.kind == "train" and request.get("resume"):
+                established = read_json(job.folder / "config.json", {}) or {}
+                if established.get("train"):
+                    request = {
+                        **request,
+                        "config": {
+                            **established,
+                            "train": {
+                                **established["train"],
+                                **((request.get("config") or {}).get("train") or {}),
+                            },
+                        },
+                    }
+            if job.kind == "train":
+                # Free any warm inference model from VRAM before launching train.py
+                if self.runtime_cache.unload():
+                    emit("stage", message="unloaded warm inference model to free VRAM for training")
+                base_checkpoint, _name = self.resolver.resolve(request.get("base"))
+                artifacts, result = self._train(job, request, base_checkpoint, emit)
+            else:
+                base_checkpoint, _name = self.resolver.resolve(
+                    request.get("base"), model_hint=request.get("model")
+                )
+                artifacts, result = self._generate(job, request, base_checkpoint, emit)
             self.registry.finish(
                 job,
                 "completed",
@@ -906,6 +968,7 @@ class ColabInferenceService:
                 total=int(result.get("total") or job.total),
                 artifacts=artifacts,
                 record=result.get("record"),
+                training_seconds=result.get("training_seconds"),
                 message="finished",
             )
         except Stopped:
@@ -915,7 +978,48 @@ class ColabInferenceService:
             # Free VRAM on OOM so the next request can recover cleanly
             if "out of memory" in str(exc).lower():
                 self.runtime_cache.unload()
-            self.registry.finish(job, "failed", error=log_line(exc) or "inference failed")
+            self.registry.finish(job, "failed", error=log_line(exc) or "the job failed")
+
+    def _train(self, job: Job, request: dict, base_checkpoint: Path, emit):
+        from irodori_tts.cloud import runners
+
+        config = runners.train_config(request.get("config") or {}, base_checkpoint)
+        write_json(job.folder / "config.json", config)
+        manifest = job.folder / "input" / "manifest.jsonl"
+        resume = None
+        if request.get("resume"):
+            checkpoint, _step = runners.latest_checkpoint(job.folder / "output")
+            if checkpoint is not None:
+                resume = checkpoint
+        result = runners.run_training(
+            folder=job.folder,
+            config=config,
+            base_checkpoint=base_checkpoint,
+            manifest=manifest,
+            emit=emit,
+            stop_file=job.stop_file,
+            resume_checkpoint=resume,
+        )
+        artifacts = self._publish_adapter(job, runners, result)
+        return artifacts, result
+
+    def _publish_adapter(self, job: Job, runners, result: dict) -> dict:
+        output = job.folder / "output"
+        checkpoint = result.get("checkpoint")
+        if checkpoint is None:
+            raise runners.RunError("training produced no checkpoint")
+        archive = output / "adapter.zip"
+        runners.zip_checkpoint(checkpoint, archive)
+        record = {
+            "step": result.get("step"),
+            "total": result.get("total"),
+            "training_seconds": result.get("training_seconds"),
+            "device": job.device,
+            "gpu": job.gpu,
+        }
+        result["record"] = record
+        write_json(output / "result.json", record)
+        return {"adapter_archive": "adapter.zip", "result": "result.json"}
 
     def _synthesize_one(
         self,
@@ -1080,8 +1184,15 @@ def create_app(service: ColabInferenceService):
             return error(exc.status, exc.message)
 
     @app.post("/api/v1/jobs/{job_id}/continue")
-    def continue_job(job_id: str):
-        return error(400, "training continuation is disabled on this inference-only Colab backend")
+    async def continue_job(job_id: str, request: Request):
+        try:
+            body = json.loads(await request.body() or b"{}")
+        except ValueError:
+            return error(400, "the body is not valid JSON")
+        try:
+            return service.continue_job(job_id, body if isinstance(body, dict) else {})
+        except JobError as exc:
+            return error(exc.status, exc.message)
 
     @app.post("/api/v1/unload")
     def unload():

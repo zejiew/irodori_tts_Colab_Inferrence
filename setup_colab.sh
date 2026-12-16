@@ -17,7 +17,7 @@ done
 PYTHON="${PYTHON:-python3}"
 
 echo "================================================================"
-echo " Irodori-TTS Google Colab Environment Setup (Inference Only)"
+echo " Irodori-TTS Google Colab Setup (Inference + LoRA Training)"
 echo "================================================================"
 
 "$PYTHON" - <<'PY'
@@ -58,14 +58,28 @@ wanted = [
     ("yaml", "pyyaml>=6.0"),
     ("tqdm", "tqdm>=4.66.0"),
     ("einops", "einops>=0.7.0"),
+    ("torchdata", "torchdata>=0.11.0"),
+    ("datasets", "datasets>=3.0.0"),
+    ("wandb", "wandb>=0.17.0"),
 ]
 
 missing = [spec for mod, spec in wanted if importlib.util.find_spec(mod) is None]
 if missing:
     print("Installing missing packages:", ", ".join(missing), flush=True)
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "--no-cache-dir", *missing])
+    import tempfile, pathlib
+    cfile = tempfile.NamedTemporaryFile("w", delete=False, suffix=".txt")
+    for pkg in ("torch", "torchaudio", "torchvision"):
+        try:
+            cfile.write(f"{pkg}=={importlib.metadata.version(pkg)}\n")
+        except importlib.metadata.PackageNotFoundError:
+            pass
+    cfile.close()
+    try:
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "--no-cache-dir", "-c", cfile.name, *missing])
+    finally:
+        pathlib.Path(cfile.name).unlink(missing_ok=True)
 else:
-    print("All base inference packages are already installed.", flush=True)
+    print("All base inference & training packages are already installed.", flush=True)
 PY
 
 echo
@@ -99,6 +113,8 @@ required = [
     "torchaudio",
     "transformers",
     "peft",
+    "torchdata",
+    "datasets",
     "safetensors",
     "soundfile",
     "dacvae",

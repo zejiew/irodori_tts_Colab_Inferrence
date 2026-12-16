@@ -50,6 +50,28 @@ class _StubService(colab_server.ColabInferenceService):
         # Override only the low-level synthesize + save_audio to avoid loading real weights
         return super()._generate(job, request, base_checkpoint, emit)
 
+    def _train(self, job, request, base_checkpoint, emit):
+        output = job.folder / "output"
+        ckpt = output / "checkpoint_final"
+        ckpt.mkdir(parents=True, exist_ok=True)
+        (ckpt / "adapter_config.json").write_text('{"r": 16}', encoding="utf-8")
+        (ckpt / "adapter_model.safetensors").write_bytes(b"stub-trained-lora")
+        (ckpt / "complete.json").write_text('{"step": 10}', encoding="utf-8")
+        max_steps = int(((request.get("config") or {}).get("train") or {}).get("max_steps") or 10)
+        emit("progress", step=max_steps, total=max_steps, loss=0.123)
+        archive = output / "adapter.zip"
+        with zipfile.ZipFile(archive, "w") as zf:
+            zf.write(ckpt / "adapter_config.json", "adapter_config.json")
+            zf.write(ckpt / "adapter_model.safetensors", "adapter_model.safetensors")
+            zf.write(ckpt / "complete.json", "complete.json")
+        record = {"step": max_steps, "total": max_steps, "training_seconds": 0.1}
+        return {"adapter_archive": "adapter.zip", "result": "result.json"}, {
+            "step": max_steps,
+            "total": max_steps,
+            "training_seconds": 0.1,
+            "record": record,
+        }
+
     def _synthesize_one(self, *, folder, request_body, base_checkpoint, emit, watermark):
         payload, adapter = colab_server.build_sampling_payload(
             request_body, folder, self.adapter_cache
@@ -132,20 +154,43 @@ def main() -> int:
             ok_probe = probe(base_url, token)
             assert ok_probe.get("ok") is True, ok_probe
             assert "generate" in ok_probe.get("kinds", [])
-            assert "train" not in ok_probe.get("kinds", [])
+            assert "train" in ok_probe.get("kinds", [])
             bad_probe = probe(base_url, "wrong-token")
             assert bad_probe.get("ok") is False
             print("[ok] health & token auth probe passed")
 
             client = CloudClient(base_url, token, poll=0.25)
 
-            # 2. Training job must be rejected cleanly
-            try:
-                client.create_job("train", {"config": {"train": {}}, "base": {"id": "v4.1-small"}})
-                raise AssertionError("train should have been rejected")
-            except CloudError as exc:
-                assert exc.status == 400
-            print("[ok] train job rejected cleanly on inference-only backend")
+            # 2. LoRA training + continue_job + adapter.zip download
+            manifest = root / "manifest.jsonl"
+            manifest.write_text('{"latent_path": "latents/001.pt"}\n', encoding="utf-8")
+            latent = root / "001.pt"
+            latent.write_bytes(b"stub-latent")
+            train_req = {
+                "config": {"train": {"max_steps": 10}},
+                "base": {"id": "v4.1-small"},
+                "resume": False,
+            }
+            tjob = client.create_job(
+                "train",
+                train_req,
+                files=[
+                    ("manifest", manifest, "manifest.jsonl"),
+                    ("latent", latent, "latents/001.pt"),
+                ],
+            )
+            tfinal = client.wait(tjob["id"])
+            assert tfinal["state"] == "completed", tfinal
+            trained_zip = root / "trained_adapter.zip"
+            client.download(tjob["id"], "adapter.zip", trained_zip)
+            assert trained_zip.is_file() and trained_zip.stat().st_size > 0
+            cjob = client.continue_job(
+                tjob["id"],
+                {"request": {"config": {"train": {"max_steps": 20}}, "base": {"id": "v4.1-small"}, "resume": True}},
+            )
+            cfinal = client.wait(cjob["id"])
+            assert cfinal["state"] == "completed" and cfinal["step"] == 20, cfinal
+            print("[ok] LoRA training + adapter.zip download + continue_job passed")
 
             # 3. Single generate job with reference audio + adapter.zip (exact desktop worker layout!)
             ref_wav = root / "ref.wav"

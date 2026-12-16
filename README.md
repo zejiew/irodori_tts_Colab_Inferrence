@@ -1,8 +1,6 @@
-# Irodori-TTS-Desktop — Google Colab 云端推理后端
+# Irodori-TTS-Desktop — Google Colab 云端训练与推理后端
 
-本目录是在**不改动原项目任何文件**的前提下，基于现有 `Irodori-TTS-Desktop` 云端协议（`PROTOCOL_VERSION = 1`）专门为 **Google Colab GPU** 开发的推理后端。
-
-启动后，直接在桌面端 **设置 → 云端后端** 中填入公网 HTTPS 地址与访问令牌，即可把语音生成（单条生成、预览、批量生成、参考音频克隆、LoRA 音色推理）全部交给 Google Colab GPU 执行。
+本目录是在**不改动原项目任何文件**的前提下，基于现有 `Irodori-TTS-Desktop` 云端协议（`PROTOCOL_VERSION = 1`）专门为 **Google Colab GPU** 开发的后端，同时支持 **LoRA 音色训练**（含继续训练与安全边界停止）与 **语音推理**（单条生成、预览、批量生成、参考音频克隆、LoRA 音色推理）。
 
 ---
 
