@@ -69,9 +69,19 @@ else:
 PY
 
 echo
-echo "[3/3] Installing DACVAE audio codec (--no-deps so CUDA PyTorch is untouched)..."
+echo "[3/3] Installing DACVAE audio codec (with deps, pinning Colab's CUDA PyTorch)..."
 if ! "$PYTHON" -c "from dacvae import DACVAE" >/dev/null 2>&1; then
-  "$PYTHON" -m pip install --no-cache-dir --no-deps "git+https://github.com/facebookresearch/dacvae"
+  CONSTRAINT_FILE="$(mktemp)"
+  "$PYTHON" - <<'PY' > "$CONSTRAINT_FILE"
+import importlib.metadata
+for pkg in ("torch", "torchaudio", "torchvision"):
+    try:
+        print(f"{pkg}=={importlib.metadata.version(pkg)}")
+    except importlib.metadata.PackageNotFoundError:
+        pass
+PY
+  "$PYTHON" -m pip install --no-cache-dir -c "$CONSTRAINT_FILE" "git+https://github.com/facebookresearch/dacvae"
+  rm -f "$CONSTRAINT_FILE"
 fi
 
 if [[ "$INSTALL_QUANTIZED" -eq 1 ]]; then
